@@ -1,5 +1,6 @@
 .env
 .env.enc
+.precheck/
 __pycache__/
 *.pyc
 data/
