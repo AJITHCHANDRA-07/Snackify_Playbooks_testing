@@ -277,6 +277,55 @@ def try_find_otp_input(page: Page):
     return None
 
 
+def capture_ui_change_observation(
+    page: Page, auth_state: str, booking_state: str, lines: list[str]
+) -> tuple[str, dict[str, Any]]:
+    """Capture sanitized controls and aria_snapshot when UI changes or controls are missing."""
+    raw_controls = page.evaluate(
+        """() => {
+            const isVisible = (el) => {
+                const s = window.getComputedStyle(el);
+                if (!s || s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            };
+            const sel = 'button, a, [role="button"], [role="tab"], [role="menuitem"], [role="radio"]';
+            const out = [];
+            for (const el of document.querySelectorAll(sel)) {
+                if (!isVisible(el)) continue;
+                const txt = (el.getAttribute('aria-label') || el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 120);
+                if (txt) out.push({ tag: el.tagName.toLowerCase(), label: txt, disabled: Boolean(el.disabled) });
+                if (out.length >= 30) break;
+            }
+            return out;
+        }"""
+    )
+    controls = [
+        {
+            "tag": c["tag"],
+            "label": sanitize_for_db(c["label"]),
+            "disabled": bool(c["disabled"]),
+        }
+        for c in raw_controls
+    ]
+    aria = ""
+    try:
+        aria = sanitize_for_db(page.locator("body").aria_snapshot(timeout=3000))
+    except Exception:
+        pass
+    ctrl_summary = ", ".join(c["label"] for c in controls[:8]) or "none"
+    summary_msg = (
+        f"Snackify UI changed ({auth_state}/{booking_state}). "
+        f"Observed controls: {ctrl_summary}"
+    )
+    details = {
+        "lines": lines[:15],
+        "observed_controls": controls,
+        "aria_snapshot": aria,
+    }
+    return summary_msg, details
+
+
 def extract_booking_status(page: Page, lines: list[str]) -> tuple[str, list[str]]:
     """Extract focused meal-booking status, already-booked confirmation, or notices."""
     booked_lines = [line for line in lines if ALREADY_BOOKED_RE.search(line)]
@@ -473,9 +522,11 @@ def run_agent(
                 auth_state = "authenticated"
             else:
                 auth_state = "unknown"
-                status_message = "Unexpected or unauthenticated screen: " + " | ".join(lines[:6])
+                status_message, details = capture_ui_change_observation(
+                    page, auth_state, "unknown_screen", lines
+                )
                 send_and_log(db, run_id, wa, status_message)
-                db.finish_run(run_id, page.url, auth_state, booking_state, status_message, {"lines": lines[:15]})
+                db.finish_run(run_id, page.url, auth_state, booking_state, status_message, details)
                 return {"run_id": run_id, "auth_state": auth_state, "booking_state": booking_state, "status_message": status_message}
 
             b_state, notices = extract_booking_status(page, lines)
@@ -514,8 +565,9 @@ def run_agent(
                     send_and_log(db, run_id, wa, status_message)
                 else:
                     booking_state = "no_enabled_book_control"
-                    status_message = "Snackify Authenticated (no enabled Book button found): " + " | ".join(lines[:6])
-                    details = {"lines": lines[:15]}
+                    status_message, details = capture_ui_change_observation(
+                        page, auth_state, booking_state, lines
+                    )
                     send_and_log(db, run_id, wa, status_message)
             else:
                 booking_state = "observed_open_or_ready"

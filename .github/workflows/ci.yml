@@ -77,7 +77,9 @@ jobs:
           for day in (19, 20):
               assert get_ist_schedule_meal(datetime(2026, 12, day, 12, 0, tzinfo=IST_TZ)) is None
 
-          db = LocalDB(Path('data/ci_test.db'))
+          test_db = Path('data/ci_test.db')
+          test_db.unlink(missing_ok=True)
+          db = LocalDB(test_db)
           assert db.is_booked_for_date('2099-01-01') is False
           rid = db.start_run('ci_test')
           db.finish_run(rid, 'https://snackify.applywizz.ai/', 'authenticated', 'already_booked', 'Your meal has been booked', booking_date='2099-01-01')
