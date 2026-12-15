@@ -1,0 +1,66 @@
+name: Precheck Gate
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  precheck:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyyaml
+          python -m playwright install chromium --with-deps
+
+      - name: Run 12-check precheck
+        env:
+          TWILIO_ACCOUNT_SID: AC_DUMMY_CI_ACCOUNT_SID
+          TWILIO_AUTH_TOKEN: dummy_ci_auth_token
+          TWILIO_WHATSAPP_FROM: whatsapp:+14155238886
+          USER_WHATSAPP_TO: whatsapp:+910000000000
+          SNACKIFY_EMAIL: ci-test@example.invalid
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            node scripts/precheck/precheck.mjs --mode=branch --base="origin/${{ github.base_ref }}"
+          else
+            node scripts/precheck/precheck.mjs --mode=full --allow-main
+          fi
+
+      - name: Publish precheck report to step summary
+        if: always()
+        run: |
+          if [ -f .precheck/report.md ]; then
+            cat .precheck/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload precheck report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: precheck-report
+          path: .precheck/report.md
+          if-no-files-found: ignore

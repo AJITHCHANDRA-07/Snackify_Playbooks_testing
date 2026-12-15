@@ -1,0 +1,32 @@
+{
+  "baseRef": "origin/main",
+  "maxFileSizeMB": 5,
+  "migrationDirs": ["migrations"],
+  "smokeImportPrefixes": [
+    "src/",
+    ".agents/skills/snackify-browser-observer/scripts/"
+  ],
+  "smokeImportExclude": [],
+  "dummyEnv": {
+    "TWILIO_ACCOUNT_SID": "AC_DUMMY_CI_ACCOUNT_SID",
+    "TWILIO_AUTH_TOKEN": "dummy_test_auth_token_0000000000",
+    "TWILIO_WHATSAPP_FROM": "whatsapp:+14155238886",
+    "USER_WHATSAPP_TO": "whatsapp:+910000000000",
+    "SNACKIFY_EMAIL": "ci-test@example.invalid"
+  },
+  "commands": {
+    "lint": [
+      "python -c \"import ast; from pathlib import Path; src=Path('.agents/skills/snackify-browser-observer/scripts/observe.py').read_text(encoding='utf-8'); tree=ast.parse(src); called={n.func.attr for n in ast.walk(tree) if isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute)}; forbidden={'click','dblclick','fill','type','press','check','uncheck','select_option','submit','screenshot','launch_persistent_context','storage_state','cookies','set_input_files'}; assert not (called & forbidden); print('observe_ast_guard: OK')\""
+    ],
+    "tests": [
+      "python -c \"import sys; from datetime import datetime; from pathlib import Path; sys.path.insert(0,'src'); from snackify_agent import get_ist_schedule_meal, IST_TZ; from local_db import LocalDB; assert get_ist_schedule_meal(datetime(2026,12,14,8,0,tzinfo=IST_TZ))=='Veg'; assert all(get_ist_schedule_meal(datetime(2026,12,d,10,0,tzinfo=IST_TZ))=='Non-Veg' for d in (15,16,17,18)); assert all(get_ist_schedule_meal(datetime(2026,12,d,12,0,tzinfo=IST_TZ)) is None for d in (19,20)); db_p=Path('.precheck/test_guard.db'); db_p.unlink(missing_ok=True); db=LocalDB(db_p); rid=db.start_run('precheck'); db.finish_run(rid,'https://snackify.applywizz.ai/','authenticated','already_booked','Your meal has been booked',booking_date='2099-01-01'); assert db.is_booked_for_date('2099-01-01'); print('schedule_and_db_checks: OK')\"",
+      "python src/snackify_agent.py --offline-test otp_then_closed_6pm",
+      "python src/snackify_agent.py --offline-test otp_then_book_open --allow-book",
+      "python src/snackify_agent.py --offline-test otp_then_already_booked",
+      "python .agents/skills/snackify-browser-observer/scripts/observe.py --offline-test-suite"
+    ],
+    "build": [
+      "python -m py_compile src/env_crypto.py src/local_db.py src/twilio_client.py src/snackify_agent.py .agents/skills/snackify-browser-observer/scripts/observe.py"
+    ]
+  }
+}
