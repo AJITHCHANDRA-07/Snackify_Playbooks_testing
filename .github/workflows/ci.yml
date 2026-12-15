@@ -33,6 +33,21 @@ jobs:
         run: |
           python -m py_compile src/local_db.py src/twilio_client.py src/snackify_agent.py .agents/skills/snackify-browser-observer/scripts/observe.py
 
+      - name: Code pattern & secrets hygiene check
+        run: |
+          python -c "
+          from pathlib import Path
+          import re
+          for p in list(Path('src').glob('*.py')) + [Path('.agents/skills/snackify-browser-observer/scripts/observe.py')]:
+              txt = p.read_text(encoding='utf-8')
+              assert '.screenshot(' not in txt, f'Disallowed screenshot() call in {p}'
+              assert 'launch_persistent_context' not in txt, f'Disallowed persistent context in {p}'
+              assert not re.search(r'AC[0-9a-f]{32}', txt), f'Possible hardcoded Twilio SID in {p}'
+          assert Path('Dockerfile').exists(), 'Missing Dockerfile'
+          assert Path('requirements.txt').exists(), 'Missing requirements.txt'
+          print('code_pattern_and_hygiene: OK')
+          "
+
       - name: Verify observe.py read-only AST guard
         run: |
           python -c "
