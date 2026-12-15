@@ -1,0 +1,10 @@
+.env
+.env.enc
+__pycache__/
+*.pyc
+data/
+*.db
+*.sqlite
+*.sqlite3
+observations/
+reports/

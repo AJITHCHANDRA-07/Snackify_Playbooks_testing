@@ -1,0 +1,777 @@
+"""End-to-end Snackify agent with Twilio WhatsApp 6-digit OTP relay and local SQLite logging."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import threading
+import time
+from typing import Any, Protocol
+from urllib.parse import urlparse
+
+from playwright.sync_api import Page, Route, sync_playwright
+
+from local_db import LocalDB, sanitize_for_db
+from twilio_client import (
+    TwilioConfig,
+    TwilioWhatsAppClient,
+    extract_six_digit_code,
+    load_env_file,
+)
+
+ALLOWED_HOST = "snackify.applywizz.ai"
+DEFAULT_URL = f"https://{ALLOWED_HOST}/"
+
+BOOKING_CLOSED_RE = re.compile(
+    r"(tomorrow's meal|opens at\s+\d+(?::\d+)?\s*(?:AM|PM)\s*IST|night booking opens at|night shift:.*between|booking closed|sold out|unavailable)",
+    re.IGNORECASE,
+)
+ALREADY_BOOKED_RE = re.compile(
+    r"(your meal has been booked|already booked|booking confirmed)",
+    re.IGNORECASE,
+)
+MEAL_CARD_RE = re.compile(
+    r"\b(veg|non[- ]?veg|book meal|book now|select meal)\b",
+    re.IGNORECASE,
+)
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
+
+
+def get_ist_schedule_meal(now_ist: datetime | None = None) -> str | None:
+    """Return 'Veg' on Mon, 'Non-Veg' on Tue-Fri, and None on Sat/Sun (IST)."""
+    dt = now_ist or datetime.now(IST_TZ)
+    wd = dt.weekday()
+    if wd == 0:
+        return "Veg"
+    if wd in (1, 2, 3, 4):
+        return "Non-Veg"
+    return None
+OTP_CUE_RE = re.compile(
+    r"(verification code|enter code|6[- ]?digit|one[- ]?time|otp|verify your email)",
+    re.IGNORECASE,
+)
+MFA_APP_CUE_RE = re.compile(
+    r"(microsoft authenticator|approve sign[- ]?in)",
+    re.IGNORECASE,
+)
+CAPTCHA_CUE_RE = re.compile(
+    r"(captcha|verify you are human|i am not a robot|turnstile|recaptcha|hcaptcha)",
+    re.IGNORECASE,
+)
+AUTHENTICATED_CUE_RE = re.compile(
+    r"(account menu|recent orders|quick checkout|tomorrow's meal|applywizz pantry)",
+    re.IGNORECASE,
+)
+
+
+class WhatsAppMessenger(Protocol):
+    def send_message(self, body: str) -> str: ...
+    def poll_for_reply(
+        self, after_utc: datetime, timeout_seconds: int = 180, poll_interval: float = 2.0
+    ) -> dict[str, str] | None: ...
+
+
+class MockWhatsAppClient:
+    """Offline mock WhatsApp client for local end-to-end testing without Twilio calls."""
+
+    def __init__(self, simulated_reply: str = "123456") -> None:
+        self.sent_messages: list[str] = []
+        self.simulated_reply = simulated_reply
+
+    def send_message(self, body: str) -> str:
+        self.sent_messages.append(body)
+        return f"SM_MOCK_{len(self.sent_messages)}"
+
+    def poll_for_reply(
+        self, after_utc: datetime, timeout_seconds: int = 180, poll_interval: float = 2.0
+    ) -> dict[str, str] | None:
+        return {
+            "sid": "SM_MOCK_INBOUND_1",
+            "body": self.simulated_reply,
+            "date_created": datetime.now(timezone.utc).isoformat(),
+        }
+
+
+def is_allowed_url(url: str) -> bool:
+    parsed = urlparse(url)
+    return (
+        parsed.scheme.lower() == "https"
+        and not parsed.username
+        and not parsed.password
+        and (parsed.hostname or "").lower() == ALLOWED_HOST
+    )
+
+
+def get_visible_lines(page: Page, max_lines: int = 60) -> list[str]:
+    raw = page.evaluate(
+        """() => {
+            if (!document.body) return [];
+            return (document.body.innerText || '')
+                .split(/\\r?\\n/)
+                .map(s => s.trim().replace(/\\s+/g, ' '))
+                .filter(Boolean);
+        }"""
+    )
+    out: list[str] = []
+    seen: set[str] = set()
+    for line in raw:
+        clean = sanitize_for_db(line)
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+        if len(out) >= max_lines:
+            break
+    return out
+
+
+def poll_whatsapp_with_event_loop(
+    page: Page,
+    wa: WhatsAppMessenger,
+    after_utc: datetime,
+    timeout_seconds: int = 180,
+    seen_sids: set[str] | None = None,
+) -> dict[str, str] | None:
+    """Poll Twilio on a background thread while keeping Playwright's event loop responsive."""
+    done = threading.Event()
+    holder: list[dict[str, str] | None] = [None]
+
+    def _worker() -> None:
+        try:
+            if seen_sids is not None:
+                try:
+                    holder[0] = wa.poll_for_reply(
+                        after_utc=after_utc,
+                        timeout_seconds=timeout_seconds,
+                        poll_interval=2.0,
+                        seen_sids=seen_sids,
+                    )
+                    return
+                except TypeError:
+                    pass
+            holder[0] = wa.poll_for_reply(
+                after_utc=after_utc, timeout_seconds=timeout_seconds, poll_interval=2.0
+            )
+        finally:
+            done.set()
+
+    threading.Thread(target=_worker, daemon=True).start()
+    while not done.is_set():
+        page.wait_for_timeout(250)
+    return holder[0]
+
+
+def send_and_log(
+    db: LocalDB, run_id: int, wa: WhatsAppMessenger, message: str
+) -> str:
+    sid = wa.send_message(message)
+    db.log_whatsapp(run_id=run_id, direction="outbound", body=message, twilio_sid=sid)
+    return sid
+
+
+def find_visible_action_button(page: Page, pattern: re.Pattern[str]):
+    """Find a visible auth/navigation button matching pattern, or a form submit button."""
+    btn = (
+        page.locator('button, [role="button"], input[type="submit"]')
+        .filter(has_text=pattern)
+        .first
+    )
+    if btn.count() > 0 and btn.is_visible():
+        return btn
+    submit_btn = page.locator('form button[type="submit"], button[type="submit"], input[type="submit"]').first
+    if submit_btn.count() > 0 and submit_btn.is_visible():
+        return submit_btn
+    return None
+
+
+def wait_for_email_or_next_state(page: Page, timeout_sec: float = 10.0) -> list[str]:
+    """Wait briefly for SPA hydration until email input, OTP prompt, or authenticated UI is visible."""
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        lines = get_visible_lines(page)
+        combined = " ".join(lines)
+        email_loc = page.locator(
+            'input[type="email"], input[name*="email" i], input[placeholder*="email" i]'
+        ).first
+        if (
+            (email_loc.count() > 0 and email_loc.is_visible())
+            or try_find_otp_input(page) is not None
+            or OTP_CUE_RE.search(combined)
+            or AUTHENTICATED_CUE_RE.search(combined)
+        ):
+            return lines
+        page.wait_for_timeout(500)
+    return get_visible_lines(page)
+
+
+def wait_for_otp_or_next_state(page: Page, timeout_sec: float = 10.0) -> list[str]:
+    """Wait after clicking Continue until OTP input/prompt or authenticated UI appears."""
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        lines = get_visible_lines(page)
+        combined = " ".join(lines)
+        if (
+            try_find_otp_input(page) is not None
+            or OTP_CUE_RE.search(combined)
+            or MFA_APP_CUE_RE.search(combined)
+            or AUTHENTICATED_CUE_RE.search(combined)
+        ):
+            return lines
+        page.wait_for_timeout(500)
+    return get_visible_lines(page)
+
+
+def wait_for_authenticated_ui(page: Page, timeout_sec: float = 12.0) -> list[str]:
+    """Wait after OTP submission until authenticated pantry UI or error appears."""
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        lines = get_visible_lines(page)
+        combined = " ".join(lines)
+        if AUTHENTICATED_CUE_RE.search(combined) or "/request" in urlparse(page.url).path:
+            return lines
+        page.wait_for_timeout(500)
+    return get_visible_lines(page)
+
+
+def try_fill_email_and_continue(page: Page, email: str) -> bool:
+    """Fill email input if visible and click Continue/Next/Submit (or press Enter)."""
+    email_loc = page.locator(
+        'input[type="email"], input[name*="email" i], input[placeholder*="email" i]'
+    ).first
+    if email_loc.count() == 0 or not email_loc.is_visible():
+        return False
+    print("[AGENT] Filling email input...", flush=True)
+    email_loc.fill(email)
+    cont_btn = find_visible_action_button(
+        page, re.compile(r"(continue|next|send|get\s*code|otp|sign\s*in|log\s*in)", re.I)
+    )
+    if cont_btn is not None:
+        label = sanitize_for_db(cont_btn.inner_text() or cont_btn.get_attribute("value") or "submit")
+        print(f"[AGENT] Clicking auth button: {label}", flush=True)
+        cont_btn.click()
+        page.wait_for_timeout(2000)
+        return True
+    print("[AGENT] No Continue button matched; pressing Enter on email field...", flush=True)
+    email_loc.press("Enter")
+    page.wait_for_timeout(2000)
+    return True
+
+
+def try_find_otp_input(page: Page):
+    """Locate a visible 6-digit OTP/verification code input if present."""
+    otp_loc = page.locator(
+        'input[autocomplete="one-time-code"], input[maxlength="6"], '
+        'input[inputmode="numeric"], input[placeholder="000000"], '
+        'input[name*="otp" i], input[name*="code" i], '
+        'input[placeholder*="code" i], input[placeholder*="otp" i]'
+    ).first
+    if otp_loc.count() > 0 and otp_loc.is_visible():
+        return otp_loc
+    fallback = page.locator('input[type="text"], input[type="tel"], input[type="number"], input:not([type])').first
+    if fallback.count() > 0 and fallback.is_visible():
+        return fallback
+    return None
+
+
+def extract_booking_status(page: Page, lines: list[str]) -> tuple[str, list[str]]:
+    """Extract focused meal-booking status, already-booked confirmation, or notices."""
+    booked_lines = [line for line in lines if ALREADY_BOOKED_RE.search(line)]
+    if booked_lines:
+        return "already_booked", booked_lines
+    notices = [line for line in lines if BOOKING_CLOSED_RE.search(line)]
+    has_meal_cards = any(MEAL_CARD_RE.search(line) for line in lines)
+    book_btns = page.get_by_role(
+        "button", name=re.compile(r"\b(book|confirm|order)\b", re.I)
+    )
+    has_enabled_book = False
+    for idx in range(min(book_btns.count(), 10)):
+        btn = book_btns.nth(idx)
+        if btn.is_visible() and btn.is_enabled():
+            label = sanitize_for_db(btn.inner_text())
+            if not re.search(r"order again", label, re.I):
+                has_enabled_book = True
+                break
+
+    if notices and not has_enabled_book:
+        return "closed_opens_later", notices
+    if has_meal_cards or has_enabled_book:
+        meal_lines = [
+            line
+            for line in lines
+            if MEAL_CARD_RE.search(line) or BOOKING_CLOSED_RE.search(line)
+        ]
+        return "open_or_ready", meal_lines or notices
+    return "no_meal_cards", notices or lines[:5]
+
+
+def run_agent(
+    email: str,
+    allow_book: bool = False,
+    meal_query: str = "",
+    headed: bool = True,
+    otp_timeout_sec: int = 180,
+    pause_on_stop: bool = False,
+    scheduled: bool = False,
+    offline_scenario: str = "",
+    project_root: Path = Path("."),
+) -> dict[str, Any]:
+    env_path = project_root / ".env"
+    load_env_file(env_path)
+
+    db = LocalDB(project_root / "data" / "snackify.db")
+    today_ist = datetime.now(IST_TZ).strftime("%Y-%m-%d")
+
+    if scheduled and not offline_scenario:
+        scheduled_meal = get_ist_schedule_meal()
+        if scheduled_meal is None:
+            return {
+                "status": "holiday_skip",
+                "booking_date": today_ist,
+                "message": "Saturday/Sunday holiday in IST; skipping run.",
+            }
+        if db.is_booked_for_date(today_ist):
+            return {
+                "status": "already_booked_today_skip",
+                "booking_date": today_ist,
+                "message": "Today's meal is already booked in local DB; skipping run.",
+            }
+        if not meal_query:
+            meal_query = scheduled_meal
+
+    mode = f"offline:{offline_scenario}" if offline_scenario else (
+        "live_book" if allow_book else "live_check"
+    )
+    run_id = db.start_run(mode=mode)
+
+    wa: WhatsAppMessenger
+    if offline_scenario:
+        wa = MockWhatsAppClient(simulated_reply="123456")
+    else:
+        wa = TwilioWhatsAppClient(TwilioConfig.from_env(env_path))
+
+    auth_state = "unknown"
+    booking_state = "unknown"
+    status_message = ""
+    details: dict[str, Any] = {}
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=(not headed) or bool(offline_scenario))
+        context = browser.new_context()
+        try:
+            page = context.new_page()
+
+            if offline_scenario:
+                install_offline_routes(page, offline_scenario)
+
+            page.goto(DEFAULT_URL, wait_until="domcontentloaded", timeout=15000)
+            lines = wait_for_email_or_next_state(page, timeout_sec=10.0)
+            combined = " ".join(lines)
+
+            if not is_allowed_url(page.url):
+                auth_state = "unexpected_redirect"
+                status_message = f"Stopped: redirected to unapproved host ({urlparse(page.url).netloc})."
+                send_and_log(db, run_id, wa, status_message)
+                db.finish_run(run_id, page.url, auth_state, booking_state, status_message)
+                return {"run_id": run_id, "auth_state": auth_state, "booking_state": booking_state, "status_message": status_message}
+
+            if CAPTCHA_CUE_RE.search(combined):
+                auth_state = "captcha_blocked"
+                status_message = "Stopped: CAPTCHA/anti-bot challenge detected. Cannot automate."
+                send_and_log(db, run_id, wa, status_message)
+                db.finish_run(run_id, page.url, auth_state, booking_state, status_message)
+                return {"run_id": run_id, "auth_state": auth_state, "booking_state": booking_state, "status_message": status_message}
+
+            # Step 1: Enter email and click Continue if login screen is shown
+            if try_fill_email_and_continue(page, email):
+                lines = wait_for_otp_or_next_state(page, timeout_sec=10.0)
+                combined = " ".join(lines)
+
+            # Step 2: 6-digit verification code via Twilio WhatsApp
+            otp_input = try_find_otp_input(page)
+            if otp_input is not None or OTP_CUE_RE.search(combined):
+                auth_state = "otp_requested"
+                seen_sids: set[str] = set()
+                if hasattr(wa, "list_recent_inbound"):
+                    try:
+                        seen_sids = {m["sid"] for m in wa.list_recent_inbound() if m.get("sid")}
+                    except Exception:
+                        seen_sids = set()
+                sent_at = datetime.now(timezone.utc)
+                print("[AGENT] Sending 6-digit verification code request to WhatsApp...", flush=True)
+                send_and_log(
+                    db,
+                    run_id,
+                    wa,
+                    "Snackify Login: Enter the 6-digit code from Microsoft Authenticator by replying to this message.",
+                )
+                print("[AGENT] Waiting for your 6-digit code reply on WhatsApp...", flush=True)
+                reply = poll_whatsapp_with_event_loop(
+                    page, wa, after_utc=sent_at, timeout_seconds=otp_timeout_sec, seen_sids=seen_sids
+                )
+                if not reply:
+                    status_message = "Timed out waiting for 6-digit verification code on WhatsApp."
+                    send_and_log(db, run_id, wa, status_message)
+                    db.finish_run(run_id, page.url, auth_state, booking_state, status_message)
+                    return {"run_id": run_id, "auth_state": auth_state, "booking_state": booking_state, "status_message": status_message}
+
+                db.log_whatsapp(
+                    run_id=run_id,
+                    direction="inbound",
+                    body=reply["body"],
+                    twilio_sid=reply.get("sid", ""),
+                )
+                otp_code = extract_six_digit_code(reply["body"])
+                if not otp_code:
+                    status_message = "Did not find a valid 6-digit code in your WhatsApp reply. Stopped."
+                    send_and_log(db, run_id, wa, status_message)
+                    db.finish_run(run_id, page.url, auth_state, booking_state, status_message)
+                    return {"run_id": run_id, "auth_state": auth_state, "booking_state": booking_state, "status_message": status_message}
+
+                otp_input = try_find_otp_input(page)
+                if otp_input is None:
+                    status_message = "Verification code received, but OTP input box is no longer visible."
+                    send_and_log(db, run_id, wa, status_message)
+                    db.finish_run(run_id, page.url, auth_state, booking_state, status_message)
+                    return {"run_id": run_id, "auth_state": auth_state, "booking_state": booking_state, "status_message": status_message}
+
+                # Fill OTP strictly in memory and clear variable immediately
+                otp_input.fill(otp_code)
+                del otp_code
+                verify_btn = find_visible_action_button(
+                    page, re.compile(r"(verify|continue|submit|confirm|next|sign\s*in|log\s*in)", re.I)
+                )
+                if verify_btn is not None:
+                    label = sanitize_for_db(verify_btn.inner_text() or verify_btn.get_attribute("value") or "verify")
+                    print(f"[AGENT] Clicking OTP verify button: {label}", flush=True)
+                    verify_btn.click()
+                else:
+                    print("[AGENT] No verify button matched; pressing Enter on OTP field...", flush=True)
+                    otp_input.press("Enter")
+                lines = wait_for_authenticated_ui(page, timeout_sec=12.0)
+                combined = " ".join(lines)
+
+            elif MFA_APP_CUE_RE.search(combined):
+                auth_state = "mfa_app_prompt"
+                status_message = "Microsoft Authenticator approval required: " + " | ".join(lines[:4])
+                send_and_log(db, run_id, wa, status_message)
+                db.finish_run(run_id, page.url, auth_state, booking_state, status_message)
+                return {"run_id": run_id, "auth_state": auth_state, "booking_state": booking_state, "status_message": status_message}
+
+            # Step 3: Verify authenticated pantry state and inspect booking status
+            if not is_allowed_url(page.url):
+                auth_state = "unexpected_redirect"
+                status_message = f"Stopped: redirected off-domain ({urlparse(page.url).netloc})."
+                send_and_log(db, run_id, wa, status_message)
+                db.finish_run(run_id, page.url, auth_state, booking_state, status_message)
+                return {"run_id": run_id, "auth_state": auth_state, "booking_state": booking_state, "status_message": status_message}
+
+            if AUTHENTICATED_CUE_RE.search(combined) or "/request" in urlparse(page.url).path:
+                auth_state = "authenticated"
+            else:
+                auth_state = "unknown"
+                status_message = "Unexpected or unauthenticated screen: " + " | ".join(lines[:6])
+                send_and_log(db, run_id, wa, status_message)
+                db.finish_run(run_id, page.url, auth_state, booking_state, status_message, {"lines": lines[:15]})
+                return {"run_id": run_id, "auth_state": auth_state, "booking_state": booking_state, "status_message": status_message}
+
+            b_state, notices = extract_booking_status(page, lines)
+            booking_date_to_save: str | None = None
+            if b_state == "already_booked":
+                booking_state = "already_booked"
+                booking_date_to_save = today_ist
+                status_message = " | ".join(notices)
+                details = {"notices": notices}
+                send_and_log(db, run_id, wa, status_message)
+            elif b_state in ("closed_opens_later", "no_meal_cards"):
+                booking_state = b_state
+                status_message = " | ".join(notices)
+                details = {"notices": notices}
+                send_and_log(db, run_id, wa, status_message)
+            elif allow_book:
+                book_btn = None
+                if meal_query:
+                    book_btn = page.get_by_role(
+                        "button", name=re.compile(re.escape(meal_query), re.I)
+                    ).first
+                if book_btn is None or book_btn.count() == 0 or not book_btn.is_visible():
+                    book_btn = page.get_by_role(
+                        "button", name=re.compile(r"\b(book|confirm|order)\b", re.I)
+                    ).first
+
+                if book_btn.count() > 0 and book_btn.is_visible() and book_btn.is_enabled():
+                    label = sanitize_for_db(book_btn.inner_text())
+                    book_btn.click()
+                    page.wait_for_timeout(1500)
+                    post_lines = get_visible_lines(page, max_lines=20)
+                    booking_state = "booked_action_executed"
+                    booking_date_to_save = today_ist
+                    status_message = " | ".join(post_lines[:5])
+                    details = {"clicked": label, "post_lines": post_lines[:10]}
+                    send_and_log(db, run_id, wa, status_message)
+                else:
+                    booking_state = "no_enabled_book_control"
+                    status_message = "Snackify Authenticated (no enabled Book button found): " + " | ".join(lines[:6])
+                    details = {"lines": lines[:15]}
+                    send_and_log(db, run_id, wa, status_message)
+            else:
+                booking_state = "observed_open_or_ready"
+                status_message = "Snackify Status (read-only, --allow-book not set): " + " | ".join(lines[:6])
+                details = {"lines": lines[:15]}
+                send_and_log(db, run_id, wa, status_message)
+
+            db.finish_run(
+                run_id,
+                page.url,
+                auth_state,
+                booking_state,
+                status_message,
+                details,
+                booking_date=booking_date_to_save,
+            )
+            return {
+                "run_id": run_id,
+                "url": page.url,
+                "auth_state": auth_state,
+                "booking_state": booking_state,
+                "status_message": status_message,
+                "whatsapp_sent": getattr(wa, "sent_messages", None),
+            }
+        except Exception as exc:
+            err_msg = sanitize_for_db(str(exc))
+            print(f"[AGENT ERROR] {err_msg}", file=sys.stderr, flush=True)
+            db.finish_run(run_id, "", auth_state, "error", err_msg)
+            return {
+                "run_id": run_id,
+                "auth_state": auth_state,
+                "booking_state": "error",
+                "status_message": err_msg,
+            }
+        finally:
+            if pause_on_stop and headed and not offline_scenario:
+                print("\n[AGENT] --pause-on-stop enabled. Press Enter to close the browser...", end="", flush=True)
+                try:
+                    input()
+                except EOFError:
+                    pass
+            context.close()
+            browser.close()
+
+
+def install_offline_routes(page: Page, scenario: str) -> None:
+    """Mock Snackify multi-step auth + booking flows 100% offline."""
+    state = {"step": "login"}
+
+    def handler(route: Route, request: Any) -> None:
+        url = request.url
+        if not url.startswith(f"https://{ALLOWED_HOST}"):
+            route.abort()
+            return
+
+        if scenario == "otp_then_already_booked":
+            html = """<!doctype html><html><head><title>ApplyWizz Pantry</title></head><body>
+            <main id="app">
+              <h1>Sign in to Snackify</h1>
+              <input type="email" placeholder="Enter your email" id="emailInput" />
+              <button type="button" id="contBtn">Continue →</button>
+            </main>
+            <script>
+              document.getElementById('contBtn').onclick = () => {
+                document.getElementById('app').innerHTML = `
+                  <h1>Welcome back</h1>
+                  <p>Enter the 6-digit code from Microsoft Authenticator</p>
+                  <input type="text" placeholder="000000" id="otpInput" />
+                  <button type="button" id="verifyBtn">Sign in →</button>
+                `;
+                document.getElementById('verifyBtn').onclick = () => {
+                  if (/^\\d{6}$/.test(document.getElementById('otpInput').value)) {
+                    document.getElementById('app').innerHTML = `
+                      <h1>ApplyWizz Pantry</h1>
+                      <button type="button">Account menu</button>
+                      <p>Your meal has been booked for today.</p>
+                    `;
+                  }
+                };
+              };
+            </script></body></html>"""
+            route.fulfill(status=200, content_type="text/html", body=html)
+            return
+
+        if scenario == "otp_then_closed_6pm":
+            html = """<!doctype html><html><head><title>ApplyWizz Pantry</title></head><body>
+            <main id="app">
+              <h1>Sign in to Snackify</h1>
+              <input type="email" placeholder="Enter your email" id="emailInput" />
+              <button type="button" id="contBtn">Continue →</button>
+            </main>
+            <script>
+              document.getElementById('contBtn').onclick = () => {
+                document.getElementById('app').innerHTML = `
+                  <h1>Welcome back</h1>
+                  <p>Enter the 6-digit code from Microsoft Authenticator</p>
+                  <p>for ajithchandranimmala@applywizz.ai</p>
+                  <input type="text" placeholder="000000" id="otpInput" />
+                  <button type="button" id="verifyBtn">Sign in →</button>
+                `;
+                document.getElementById('verifyBtn').onclick = () => {
+                  if (/^\d{6}$/.test(document.getElementById('otpInput').value)) {
+                    document.getElementById('app').innerHTML = `
+                      <h1>ApplyWizz Pantry</h1>
+                      <button type="button">Account menu</button>
+                      <h2>Tomorrow's Meal</h2>
+                      <p>Thu, 17 Dec</p>
+                      <p>Opens at 6 PM IST</p>
+                      <p>Night shift: book the meal for Thu, 17 Dec between 6:00 PM and 12:00 AM, one day before.</p>
+                      <p>Night booking opens at 6:00 PM IST</p>
+                    `;
+                  }
+                };
+              };
+            </script></body></html>"""
+            route.fulfill(status=200, content_type="text/html", body=html)
+            return
+
+        if scenario == "otp_then_book_open":
+            html = """<!doctype html><html><head><title>ApplyWizz Pantry</title></head><body>
+            <main id="app">
+              <h1>Sign in to Snackify</h1>
+              <input type="email" placeholder="Enter your email" id="emailInput" />
+              <button type="button" id="contBtn">Continue</button>
+            </main>
+            <script>
+              document.getElementById('contBtn').onclick = () => {
+                document.getElementById('app').innerHTML = `
+                  <h1>Enter verification code</h1>
+                  <input type="text" maxlength="6" inputmode="numeric" id="otpInput" />
+                  <button type="button" id="verifyBtn">Verify</button>
+                `;
+                document.getElementById('verifyBtn').onclick = () => {
+                  if (/^\d{6}$/.test(document.getElementById('otpInput').value)) {
+                    document.getElementById('app').innerHTML = `
+                      <h1>ApplyWizz Pantry</h1>
+                      <button type="button">Account menu</button>
+                      <h2>Tomorrow's Meal</h2>
+                      <button type="button" id="bookBtn">Book Meal</button>
+                    `;
+                    document.getElementById('bookBtn').onclick = () => {
+                      document.getElementById('app').innerHTML = `
+                        <h1>ApplyWizz Pantry</h1>
+                        <p>Booking Confirmed for Thu, 17 Dec</p>
+                      `;
+                    };
+                  }
+                };
+              };
+            </script></body></html>"""
+            route.fulfill(status=200, content_type="text/html", body=html)
+            return
+
+        if scenario == "otp_then_already_booked":
+            html = """<!doctype html><html><head><title>ApplyWizz Pantry</title></head><body>
+            <main id="app">
+              <h1>Sign in to Snackify</h1>
+              <input type="email" placeholder="Enter your email" id="emailInput" />
+              <button type="button" id="contBtn">Continue →</button>
+            </main>
+            <script>
+              document.getElementById('contBtn').onclick = () => {
+                document.getElementById('app').innerHTML = `
+                  <h1>Welcome back</h1>
+                  <p>Enter the 6-digit code from Microsoft Authenticator</p>
+                  <input type="text" placeholder="000000" id="otpInput" />
+                  <button type="button" id="verifyBtn">Sign in →</button>
+                `;
+                document.getElementById('verifyBtn').onclick = () => {
+                  if (/^\\d{6}$/.test(document.getElementById('otpInput').value)) {
+                    document.getElementById('app').innerHTML = `
+                      <h1>ApplyWizz Pantry</h1>
+                      <button type="button">Account menu</button>
+                      <p>Your meal has been booked for today.</p>
+                    `;
+                  }
+                };
+              };
+            </script></body></html>"""
+            route.fulfill(status=200, content_type="text/html", body=html)
+            return
+
+        route.abort()
+
+    page.route("**/*", handler)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Headed Snackify agent with Twilio WhatsApp OTP relay and SQLite logging."
+    )
+    parser.add_argument(
+        "--email",
+        default="",
+        help="Email address to enter on Snackify (defaults to SNACKIFY_EMAIL in .env)",
+    )
+    parser.add_argument(
+        "--allow-book",
+        action="store_true",
+        help="Allow clicking an enabled Book/Confirm button when booking is open",
+    )
+    parser.add_argument(
+        "--meal-query",
+        default="",
+        help="Optional meal button label substring to match when booking",
+    )
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run headless instead of headed Chromium",
+    )
+    parser.add_argument(
+        "--otp-timeout-sec",
+        type=int,
+        default=180,
+        help="Seconds to wait for WhatsApp 6-digit OTP reply (default: 180)",
+    )
+    parser.add_argument(
+        "--pause-on-stop",
+        action="store_true",
+        help="Keep the headed browser open until you press Enter before closing",
+    )
+    parser.add_argument(
+        "--scheduled",
+        action="store_true",
+        help="Enforce IST Mon-Fri schedule (Mon=Veg, Tue-Fri=Non-Veg, Sat/Sun=skip, skip if already booked today)",
+    )
+    parser.add_argument(
+        "--offline-test",
+        choices=["otp_then_closed_6pm", "otp_then_book_open", "otp_then_already_booked"],
+        default="",
+        help="Run an offline end-to-end simulation without accessing live Snackify or Twilio",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    project_root = Path(".").resolve()
+    load_env_file(project_root / ".env")
+    email = args.email or os.environ.get("SNACKIFY_EMAIL", "ajithchandranimmala@applywizz.ai")
+
+    result = run_agent(
+        email=email,
+        allow_book=args.allow_book,
+        meal_query=args.meal_query,
+        headed=not args.headless,
+        otp_timeout_sec=args.otp_timeout_sec,
+        pause_on_stop=args.pause_on_stop,
+        scheduled=args.scheduled,
+        offline_scenario=args.offline_test,
+        project_root=project_root,
+    )
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
