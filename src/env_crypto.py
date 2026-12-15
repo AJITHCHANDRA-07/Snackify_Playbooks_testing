@@ -17,18 +17,21 @@ class DATA_BLOB(ctypes.Structure):
     ]
 
 
-_crypt32 = ctypes.windll.crypt32
-_kernel32 = ctypes.windll.kernel32
+def _get_win32_apis():
+    if sys.platform != "win32":
+        raise RuntimeError("Windows DPAPI is only supported on Windows.")
+    return ctypes.windll.crypt32, ctypes.windll.kernel32
 
 
 def dpapi_encrypt(plaintext: bytes) -> bytes:
     """Encrypt bytes using Windows DPAPI (scoped to the current Windows user)."""
     if not plaintext:
         return b""
+    crypt32, kernel32 = _get_win32_apis()
     buf = ctypes.create_string_buffer(plaintext, len(plaintext))
     in_blob = DATA_BLOB(len(plaintext), ctypes.cast(buf, ctypes.POINTER(ctypes.c_byte)))
     out_blob = DATA_BLOB()
-    if not _crypt32.CryptProtectData(
+    if not crypt32.CryptProtectData(
         ctypes.byref(in_blob),
         "SnackifyEnv",
         None,
@@ -41,17 +44,18 @@ def dpapi_encrypt(plaintext: bytes) -> bytes:
     try:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
-        _kernel32.LocalFree(out_blob.pbData)
+        kernel32.LocalFree(out_blob.pbData)
 
 
 def dpapi_decrypt(ciphertext: bytes) -> bytes:
     """Decrypt bytes using Windows DPAPI (only succeeds for the same Windows user)."""
     if not ciphertext:
         return b""
+    crypt32, kernel32 = _get_win32_apis()
     buf = ctypes.create_string_buffer(ciphertext, len(ciphertext))
     in_blob = DATA_BLOB(len(ciphertext), ctypes.cast(buf, ctypes.POINTER(ctypes.c_byte)))
     out_blob = DATA_BLOB()
-    if not _crypt32.CryptUnprotectData(
+    if not crypt32.CryptUnprotectData(
         ctypes.byref(in_blob),
         None,
         None,
@@ -64,7 +68,7 @@ def dpapi_decrypt(ciphertext: bytes) -> bytes:
     try:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
-        _kernel32.LocalFree(out_blob.pbData)
+        kernel32.LocalFree(out_blob.pbData)
 
 
 def encrypt_env_file(env_path: Path, enc_path: Path, delete_plain: bool = False) -> None:
