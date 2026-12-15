@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 from playwright.sync_api import Page, Route, sync_playwright
 
 from local_db import LocalDB, sanitize_for_db
+from playbook_manager import discover_and_save_playbook, load_playbook
 from twilio_client import (
     TwilioConfig,
     TwilioWhatsAppClient,
@@ -275,6 +276,35 @@ def try_find_otp_input(page: Page):
     if fallback.count() > 0 and fallback.is_visible():
         return fallback
     return None
+
+
+def click_control_by_label(page: Page, label: str | None) -> bool:
+    """Click an enabled, visible interactive control matching label."""
+    if not label:
+        return False
+    loc = (
+        page.locator('button, [role="button"], [role="tab"], [role="radio"], [role="menuitem"]')
+        .filter(has_text=re.compile(rf"^\s*{re.escape(label)}\s*$", re.I))
+        .first
+    )
+    if loc.count() > 0 and loc.is_visible() and loc.is_enabled():
+        loc.click()
+        page.wait_for_timeout(800)
+        return True
+    return False
+
+
+def execute_playbook_steps(page: Page, steps: dict[str, Any]) -> str | None:
+    """Execute saved playbook steps and return clicked label summary if booked."""
+    clicked: list[str] = []
+    if steps.get("meals_tab_name") and click_control_by_label(page, steps["meals_tab_name"]):
+        clicked.append(str(steps["meals_tab_name"]))
+    if steps.get("meal_option_name") and click_control_by_label(page, steps["meal_option_name"]):
+        clicked.append(str(steps["meal_option_name"]))
+    confirm = steps.get("book_confirm_name")
+    if confirm and confirm != steps.get("meal_option_name") and click_control_by_label(page, confirm):
+        clicked.append(str(confirm))
+    return " -> ".join(clicked) if clicked else None
 
 
 def capture_ui_change_observation(
@@ -537,38 +567,73 @@ def run_agent(
                 status_message = " | ".join(notices)
                 details = {"notices": notices}
                 send_and_log(db, run_id, wa, status_message)
-            elif b_state in ("closed_opens_later", "no_meal_cards"):
+            elif b_state == "closed_opens_later" or (b_state == "no_meal_cards" and not allow_book):
                 booking_state = b_state
                 status_message = " | ".join(notices)
                 details = {"notices": notices}
                 send_and_log(db, run_id, wa, status_message)
             elif allow_book:
-                book_btn = None
-                if meal_query:
-                    book_btn = page.get_by_role(
-                        "button", name=re.compile(re.escape(meal_query), re.I)
-                    ).first
-                if book_btn is None or book_btn.count() == 0 or not book_btn.is_visible():
-                    book_btn = page.get_by_role(
-                        "button", name=re.compile(r"\b(book|confirm|order)\b", re.I)
-                    ).first
+                playbook_path = project_root / "data" / "snackify_playbook.json"
+                clicked_label: str | None = None
 
-                if book_btn.count() > 0 and book_btn.is_visible() and book_btn.is_enabled():
-                    label = sanitize_for_db(book_btn.inner_text())
-                    book_btn.click()
+                saved_playbook = load_playbook(playbook_path)
+                if saved_playbook:
+                    clicked_label = execute_playbook_steps(page, saved_playbook["steps"])
+
+                if not clicked_label:
+                    book_btn = None
+                    if meal_query:
+                        book_btn = page.get_by_role(
+                            "button", name=re.compile(re.escape(meal_query), re.I)
+                        ).first
+                    if book_btn is None or book_btn.count() == 0 or not book_btn.is_visible():
+                        book_btn = page.get_by_role(
+                            "button", name=re.compile(r"\b(book|confirm|order)\b", re.I)
+                        ).first
+                    if book_btn.count() > 0 and book_btn.is_visible() and book_btn.is_enabled():
+                        clicked_label = sanitize_for_db(book_btn.inner_text())
+                        book_btn.click()
+
+                if clicked_label:
                     page.wait_for_timeout(1500)
                     post_lines = get_visible_lines(page, max_lines=20)
                     booking_state = "booked_action_executed"
                     booking_date_to_save = today_ist
                     status_message = " | ".join(post_lines[:5])
-                    details = {"clicked": label, "post_lines": post_lines[:10]}
+                    details = {"clicked": clicked_label, "post_lines": post_lines[:10]}
                     send_and_log(db, run_id, wa, status_message)
                 else:
-                    booking_state = "no_enabled_book_control"
                     status_message, details = capture_ui_change_observation(
-                        page, auth_state, booking_state, lines
+                        page, auth_state, "no_enabled_book_control", lines
                     )
-                    send_and_log(db, run_id, wa, status_message)
+                    new_pb, pb_msg = discover_and_save_playbook(
+                        playbook_path=playbook_path,
+                        observed_controls=details["observed_controls"],
+                        aria_snapshot=details["aria_snapshot"],
+                        target_meal=meal_query or "Non-Veg",
+                    )
+                    if new_pb:
+                        auto_clicked = execute_playbook_steps(page, new_pb["steps"])
+                        if auto_clicked:
+                            page.wait_for_timeout(1500)
+                            post_lines = get_visible_lines(page, max_lines=20)
+                            booking_state = "booked_via_auto_playbook"
+                            booking_date_to_save = today_ist
+                            status_message = (
+                                f"Auto-playbook updated ({auto_clicked}): "
+                                + " | ".join(post_lines[:5])
+                            )
+                            details["playbook"] = new_pb["steps"]
+                            details["post_lines"] = post_lines[:10]
+                            send_and_log(db, run_id, wa, status_message)
+                        else:
+                            booking_state = "no_enabled_book_control"
+                            details["playbook_status"] = "saved_but_click_failed"
+                            send_and_log(db, run_id, wa, status_message)
+                    else:
+                        booking_state = "no_enabled_book_control"
+                        details["playbook_status"] = pb_msg
+                        send_and_log(db, run_id, wa, status_message)
             else:
                 booking_state = "observed_open_or_ready"
                 status_message = "Snackify Status (read-only, --allow-book not set): " + " | ".join(lines[:6])
@@ -621,6 +686,47 @@ def install_offline_routes(page: Page, scenario: str) -> None:
         url = request.url
         if not url.startswith(f"https://{ALLOWED_HOST}"):
             route.abort()
+            return
+
+        if scenario == "changed_ui_stranger":
+            html = """<!doctype html><html><head><title>ApplyWizz Pantry</title></head><body>
+            <main id="app">
+              <h1>Sign in to Snackify</h1>
+              <input type="email" placeholder="Enter your email" id="emailInput" />
+              <button type="button" id="contBtn">Continue →</button>
+            </main>
+            <script>
+              document.getElementById('contBtn').onclick = () => {
+                document.getElementById('app').innerHTML = `
+                  <h1>Welcome back</h1>
+                  <p>Enter the 6-digit code from Microsoft Authenticator</p>
+                  <input type="text" placeholder="000000" id="otpInput" />
+                  <button type="button" id="verifyBtn">Sign in →</button>
+                `;
+                document.getElementById('verifyBtn').onclick = () => {
+                  if (/^\\d{6}$/.test(document.getElementById('otpInput').value)) {
+                    document.getElementById('app').innerHTML = `
+                      <h1>ApplyWizz Pantry</h1>
+                      <button type="button">Account menu</button>
+                      <h2>Evening Pantry Selection</h2>
+                      <button type="button" id="dishVeg">Garden Salad Platter (Plant-Based)</button>
+                      <button type="button" id="dishNonVeg">Grilled Chicken Bowl (Poultry)</button>
+                      <button type="button" id="reserveBtn">Reserve Selected Dish</button>
+                    `;
+                    let chosen = '';
+                    document.getElementById('dishVeg').onclick = () => { chosen = 'Plant-Based'; };
+                    document.getElementById('dishNonVeg').onclick = () => { chosen = 'Poultry'; };
+                    document.getElementById('reserveBtn').onclick = () => {
+                      document.getElementById('app').innerHTML = `
+                        <h1>ApplyWizz Pantry</h1>
+                        <p>Reservation Confirmed: ${chosen || 'Dish'}</p>
+                      `;
+                    };
+                  }
+                };
+              };
+            </script></body></html>"""
+            route.fulfill(status=200, content_type="text/html", body=html)
             return
 
         if scenario == "otp_then_already_booked":
@@ -750,6 +856,47 @@ def install_offline_routes(page: Page, scenario: str) -> None:
             route.fulfill(status=200, content_type="text/html", body=html)
             return
 
+        if scenario == "changed_ui_stranger":
+            html = """<!doctype html><html><head><title>ApplyWizz Pantry</title></head><body>
+            <main id="app">
+              <h1>Sign in to Snackify</h1>
+              <input type="email" placeholder="Enter your email" id="emailInput" />
+              <button type="button" id="contBtn">Continue →</button>
+            </main>
+            <script>
+              document.getElementById('contBtn').onclick = () => {
+                document.getElementById('app').innerHTML = `
+                  <h1>Welcome back</h1>
+                  <p>Enter the 6-digit code from Microsoft Authenticator</p>
+                  <input type="text" placeholder="000000" id="otpInput" />
+                  <button type="button" id="verifyBtn">Sign in →</button>
+                `;
+                document.getElementById('verifyBtn').onclick = () => {
+                  if (/^\\d{6}$/.test(document.getElementById('otpInput').value)) {
+                    document.getElementById('app').innerHTML = `
+                      <h1>ApplyWizz Pantry</h1>
+                      <button type="button">Account menu</button>
+                      <h2>Evening Pantry Selection</h2>
+                      <button type="button" id="dishVeg">Garden Salad Platter (Plant-Based)</button>
+                      <button type="button" id="dishNonVeg">Grilled Chicken Bowl (Poultry)</button>
+                      <button type="button" id="reserveBtn">Reserve Selected Dish</button>
+                    `;
+                    let chosen = '';
+                    document.getElementById('dishVeg').onclick = () => { chosen = 'Plant-Based'; };
+                    document.getElementById('dishNonVeg').onclick = () => { chosen = 'Poultry'; };
+                    document.getElementById('reserveBtn').onclick = () => {
+                      document.getElementById('app').innerHTML = `
+                        <h1>ApplyWizz Pantry</h1>
+                        <p>Reservation Confirmed: ${chosen || 'Dish'}</p>
+                      `;
+                    };
+                  }
+                };
+              };
+            </script></body></html>"""
+            route.fulfill(status=200, content_type="text/html", body=html)
+            return
+
         route.abort()
 
     page.route("**/*", handler)
@@ -797,7 +944,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--offline-test",
-        choices=["otp_then_closed_6pm", "otp_then_book_open", "otp_then_already_booked"],
+        choices=["otp_then_closed_6pm", "otp_then_book_open", "otp_then_already_booked", "changed_ui_stranger"],
         default="",
         help="Run an offline end-to-end simulation without accessing live Snackify or Twilio",
     )

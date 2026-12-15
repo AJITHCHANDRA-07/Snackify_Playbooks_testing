@@ -176,6 +176,7 @@ function checkSecrets(ctx) {
     { name: "JWT", re: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
     { name: "Twilio Account SID", re: /\bAC[0-9a-f]{32}\b/ }, // precheck:allow
     { name: "GitHub Token", re: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/ },
+    { name: "Google/Gemini API Key", re: /\b(?:AQ\.[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{20,})\b/ },
   ];
   for (const [file, lines] of ctx.addedByFile.entries()) {
     if (file === "scripts/precheck/precheck.mjs" || file.startsWith("observations/")) continue;
@@ -265,6 +266,11 @@ function checkImports(ctx) {
   const localPyModules = new Set(
     ctx.files.filter((f) => f.endsWith(".py")).map((f) => posix.basename(f, ".py"))
   );
+  if (existsSync(resolve(ROOT, "src"))) {
+    for (const entry of readdirSync(resolve(ROOT, "src"))) {
+      if (entry.endsWith(".py")) localPyModules.add(posix.basename(entry, ".py"));
+    }
+  }
 
   for (const file of ctx.files) {
     const full = resolve(ROOT, file);
