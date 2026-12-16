@@ -29,7 +29,7 @@ ALLOWED_HOST = "snackify.applywizz.ai"
 DEFAULT_URL = f"https://{ALLOWED_HOST}/"
 
 BOOKING_CLOSED_RE = re.compile(
-    r"(opens at\s+\d+(?::\d+)?\s*(?:AM|PM)\s*IST|night booking opens at|night shift:.*between|booking closed|sold out|unavailable)",
+    r"(opens at\s+\d+(?::\d+)?\s*(?:AM|PM)\s*IST|night booking opens at|booking closed|sold out|unavailable)",
     re.IGNORECASE,
 )
 ALREADY_BOOKED_RE = re.compile(
@@ -37,7 +37,7 @@ ALREADY_BOOKED_RE = re.compile(
     re.IGNORECASE,
 )
 MEAL_CARD_RE = re.compile(
-    r"\b(veg|non[- ]?veg|book meal|book now|select meal)\b",
+    r"\b(veg|egg|non[- ]?veg|book meal|book now|select meal)\b",
     re.IGNORECASE,
 )
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
@@ -84,9 +84,13 @@ class WhatsAppMessenger(Protocol):
 class MockWhatsAppClient:
     """Offline mock WhatsApp client for local end-to-end testing without Twilio calls."""
 
-    def __init__(self, simulated_reply: str = "123456") -> None:
+    def __init__(self, simulated_reply: str | list[str] = "123456") -> None:
         self.sent_messages: list[str] = []
-        self.simulated_reply = simulated_reply
+        if isinstance(simulated_reply, list):
+            self._replies = list(simulated_reply)
+        else:
+            self._replies = [simulated_reply]
+        self._reply_idx = 0
 
     def send_message(self, body: str) -> str:
         self.sent_messages.append(body)
@@ -95,9 +99,12 @@ class MockWhatsAppClient:
     def poll_for_reply(
         self, after_utc: datetime, timeout_seconds: int = 180, poll_interval: float = 2.0
     ) -> dict[str, str] | None:
+        idx = min(self._reply_idx, len(self._replies) - 1)
+        body = self._replies[idx]
+        self._reply_idx += 1
         return {
-            "sid": "SM_MOCK_INBOUND_1",
-            "body": self.simulated_reply,
+            "sid": f"SM_MOCK_INBOUND_{self._reply_idx}",
+            "body": body,
             "date_created": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -288,22 +295,231 @@ def try_find_otp_input(page: Page):
 
 
 def click_control_by_label(page: Page, label: str | None) -> bool:
-    """Click an enabled, visible interactive control matching text or aria-label."""
+    """Click an enabled, visible interactive control matching text or accessible name."""
     if not label:
         return False
     selector = 'button, a, [role="button"], [role="tab"], [role="radio"], [role="menuitem"]'
-    pattern = re.compile(rf"^\s*{re.escape(label)}\s*$", re.I)
+    parts = [re.escape(p) for p in label.strip().split()]
+    if not parts:
+        return False
+    joined = r"\s+".join(parts)
+    pattern = re.compile(rf"^\s*{joined}\s*$", re.I)
     loc = page.locator(selector).filter(has_text=pattern).first
     if loc.count() > 0 and loc.is_visible() and loc.is_enabled():
         loc.click()
         page.wait_for_timeout(800)
         return True
-    aria_loc = page.locator(f'{selector}').and_(page.get_by_label(pattern)).first
-    if aria_loc.count() > 0 and aria_loc.is_visible() and aria_loc.is_enabled():
-        aria_loc.click()
+    for role in ("button", "tab", "link", "radio", "menuitem"):
+        role_loc = page.get_by_role(role, name=pattern).first
+        if role_loc.count() > 0 and role_loc.is_visible() and role_loc.is_enabled():
+            role_loc.click()
+            page.wait_for_timeout(800)
+            return True
+    return False
+
+
+def click_meal_option_or_card(page: Page, option_label: str) -> bool:
+    """Click a meal option whether rendered as an emoji button/radio or a clickable card/div."""
+    if click_control_by_label(page, option_label):
+        return True
+    core = re.sub(r"^[^\w]+|[^\w]+$", "", option_label).strip()
+    if not core:
+        core = option_label.strip()
+    core_pattern = re.compile(rf"\b{re.escape(core)}\b", re.I)
+    for sel in (
+        'button, a, [role="button"], [role="radio"], label',
+        'div[class*="card" i], div[class*="meal" i], div[class*="option" i], div[onclick], li',
+    ):
+        loc = page.locator(sel).filter(has_text=core_pattern)
+        for idx in range(min(loc.count(), 10)):
+            cand = loc.nth(idx)
+            if cand.is_visible():
+                txt = sanitize_for_db(cand.inner_text())
+                if core.lower() == "veg" and re.search(r"\bnon[- ]?veg\b", txt, re.I):
+                    continue
+                if len(txt) <= 120:
+                    cand.click()
+                    page.wait_for_timeout(800)
+                    return True
+    txt_loc = page.get_by_text(core_pattern).first
+    if txt_loc.count() > 0 and txt_loc.is_visible():
+        txt_loc.click()
         page.wait_for_timeout(800)
         return True
     return False
+
+
+def detect_meal_options(page: Page) -> list[str]:
+    """Detect visible meal choice options (e.g. Veg, Egg, Non-Veg) on the current page."""
+    raw = page.evaluate(
+        """() => {
+            const isVisible = (el) => {
+                const s = window.getComputedStyle(el);
+                if (!s || s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            };
+            const sel = 'button, [role="button"], [role="radio"], label, div[class*="card" i], div[class*="meal" i], div[class*="option" i], div[onclick], li, h3, h4, span, p';
+            const out = [];
+            for (const el of document.querySelectorAll(sel)) {
+                if (!isVisible(el)) continue;
+                const txt = (el.getAttribute('aria-label') || el.innerText || '').trim().replace(/\\s+/g, ' ');
+                if (!txt || txt.length > 80) continue;
+                out.push(txt);
+            }
+            return out;
+        }"""
+    )
+    canonical = [
+        ("Non-Veg", re.compile(r"\bnon[- ]?veg\b", re.I)),
+        ("Egg", re.compile(r"\begg\b", re.I)),
+        ("Veg", re.compile(r"\bveg\b", re.I)),
+    ]
+    found: list[str] = []
+    seen_types: set[str] = set()
+    for text in raw:
+        clean = sanitize_for_db(text)
+        if re.search(r"(between 6:00 pm|tomorrow's meal|applywizz|recent orders|order again)", clean, re.I):
+            continue
+        for kind, rx in canonical:
+            if rx.search(clean) and kind not in seen_types:
+                # Prefer concise card/button title (e.g., "Veg", "Egg", "Non-Veg Chicken Bowl")
+                found.append(clean if len(clean) <= 45 else kind)
+                seen_types.add(kind)
+                break
+    # Preserve standard display order (Veg, Egg, Non-Veg) when all/multiple are found
+    order_rank = {"veg": 0, "egg": 1, "non": 2}
+    def _rank(lbl: str) -> int:
+        low = lbl.lower()
+        if "non" in low:
+            return 2
+        if "egg" in low:
+            return 1
+        return 0
+    return sorted(found, key=_rank)
+
+
+def parse_meal_choice(reply_text: str | None, options: list[str]) -> str | None:
+    """Parse a user's WhatsApp meal selection by number (1..N) or name (Veg/Egg/Non-Veg)."""
+    if not reply_text or not options:
+        return None
+    cleaned = reply_text.strip()
+    num_m = re.match(r"^\s*(\d+)\b", cleaned)
+    if num_m:
+        idx = int(num_m.group(1))
+        if 1 <= idx <= len(options):
+            return options[idx - 1]
+    low = cleaned.lower()
+    # Check Non-Veg before Veg so "non-veg" does not match "veg"
+    for opt in options:
+        if "non" in opt.lower() and re.search(r"\bnon[- ]?veg\b", low):
+            return opt
+    for opt in options:
+        if "egg" in opt.lower() and re.search(r"\begg\b", low):
+            return opt
+    for opt in options:
+        if "non" not in opt.lower() and "egg" not in opt.lower() and re.search(r"\bveg\b", low):
+            return opt
+    for opt in options:
+        if opt.lower() in low:
+            return opt
+    return None
+
+
+FORBIDDEN_EXPLORE_RE = re.compile(
+    r"\b(cancel|delete|remove|logout|sign\s*out|account\s*menu|order\s*again|review\s*order|skip|edit|view\s*all|done|describe\s+anything|operations)\b",
+    re.IGNORECASE,
+)
+
+
+def _collect_safe_nav_labels(page: Page) -> list[str]:
+    """Collect visible, enabled, non-destructive interactive labels for element-by-element exploration."""
+    raw = page.evaluate(
+        """(allowedHost) => {
+            const isVisible = (el) => {
+                const s = window.getComputedStyle(el);
+                if (!s || s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            };
+            const sel = 'button, a, [role="button"], [role="tab"], [role="menuitem"]';
+            const out = [];
+            for (const el of document.querySelectorAll(sel)) {
+                if (!isVisible(el) || el.disabled) continue;
+                if (el.tagName.toLowerCase() === 'a') {
+                    const href = el.getAttribute('href') || '';
+                    if (href.startsWith('http')) {
+                        try {
+                            if (new URL(href).hostname.toLowerCase() !== allowedHost) continue;
+                        } catch { continue; }
+                    }
+                }
+                const txt = (el.getAttribute('aria-label') || el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 80);
+                if (txt) out.push(txt);
+            }
+            return out;
+        }""",
+        ALLOWED_HOST,
+    )
+    labels: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        clean = sanitize_for_db(item)
+        if not clean or clean in seen or FORBIDDEN_EXPLORE_RE.search(clean):
+            continue
+        seen.add(clean)
+        labels.append(clean)
+    return labels
+
+
+def explore_elements_for_meal_booking(
+    page: Page, max_steps: int = 25
+) -> tuple[list[str], list[str]]:
+    """Iterate through each safe visible element on the page to locate meal booking options."""
+    queue = _collect_safe_nav_labels(page)
+    visited: set[str] = set()
+    explored: list[str] = []
+    start_url = page.url
+
+    while queue and len(explored) < max_steps:
+        label = queue.pop(0)
+        if label in visited:
+            continue
+        visited.add(label)
+
+        if not is_allowed_url(page.url):
+            break
+        prev_url = page.url
+        if not click_control_by_label(page, label):
+            continue
+        explored.append(label)
+        page.wait_for_timeout(500)
+
+        if not is_allowed_url(page.url):
+            break
+
+        options = detect_meal_options(page)
+        if options:
+            return options, explored
+
+        lines = get_visible_lines(page)
+        b_state, _ = extract_booking_status(page, lines)
+        if b_state in ("already_booked", "open_or_ready"):
+            return [], explored
+
+        # Enqueue any newly revealed safe controls (e.g. dropdown items or sub-tabs)
+        for new_lbl in _collect_safe_nav_labels(page):
+            if new_lbl not in visited and new_lbl not in queue:
+                queue.append(new_lbl)
+
+        if page.url != prev_url and page.url != start_url:
+            try:
+                page.go_back(wait_until="domcontentloaded", timeout=8000)
+                page.wait_for_timeout(500)
+            except Exception:
+                pass
+
+    return [], explored
 
 
 def execute_playbook_steps(page: Page, steps: dict[str, Any]) -> str | None:
@@ -439,7 +655,9 @@ def run_agent(
     run_id = db.start_run(mode=mode)
 
     wa: WhatsAppMessenger
-    if offline_scenario:
+    if offline_scenario in ("night_shift_veg_egg_nonveg", "explore_hidden_tab"):
+        wa = MockWhatsAppClient(simulated_reply=["123456", "2"])
+    elif offline_scenario:
         wa = MockWhatsAppClient(simulated_reply="123456")
     else:
         wa = TwilioWhatsAppClient(TwilioConfig.from_env(env_path))
@@ -594,9 +812,91 @@ def run_agent(
                 playbook_path = project_root / "data" / "snackify_playbook.json"
                 clicked_label: str | None = None
 
-                saved_playbook = load_playbook(playbook_path)
-                if saved_playbook:
-                    clicked_label = execute_playbook_steps(page, saved_playbook["steps"])
+                # If meal options aren't shown yet, try Meals tab first, then explore each safe element.
+                meal_options = detect_meal_options(page)
+                explored_labels: list[str] = []
+                if has_meals_nav and not meal_options:
+                    if click_control_by_label(page, "Meals"):
+                        page.wait_for_timeout(800)
+                        lines = get_visible_lines(page)
+                        meal_options = detect_meal_options(page)
+
+                if not meal_options and b_state != "open_or_ready":
+                    print("[AGENT] Meal options not visible yet; exploring page elements...", flush=True)
+                    meal_options, explored_labels = explore_elements_for_meal_booking(page)
+                    lines = get_visible_lines(page)
+                    b_state, notices = extract_booking_status(page, lines)
+                    if b_state == "already_booked":
+                        booking_state = "already_booked"
+                        booking_date_to_save = today_ist
+                        status_message = " | ".join(notices)
+                        details = {"notices": notices, "explored": explored_labels}
+                        send_and_log(db, run_id, wa, status_message)
+                        db.finish_run(run_id, page.url, auth_state, booking_state, status_message, details, booking_date=booking_date_to_save)
+                        return {"run_id": run_id, "url": page.url, "auth_state": auth_state, "booking_state": booking_state, "status_message": status_message, "whatsapp_sent": getattr(wa, "sent_messages", None)}
+
+                chosen_meal: str | None = None
+                if meal_options and not meal_query:
+                    opts_lines = "\n".join(f"{i}. {opt}" for i, opt in enumerate(meal_options, 1))
+                    prompt_msg = (
+                        f"Snackify Meal Options ({today_ist}):\n{opts_lines}\n"
+                        "Reply with the number (1/2/3) or meal name (Veg / Egg / Non-Veg) to book."
+                    )
+                    seen_meal_sids: set[str] = set()
+                    if hasattr(wa, "list_recent_inbound"):
+                        try:
+                            seen_meal_sids = {m["sid"] for m in wa.list_recent_inbound() if m.get("sid")}
+                        except Exception:
+                            seen_meal_sids = set()
+                    meal_sent_at = datetime.now(timezone.utc)
+                    print("[AGENT] Sending meal options to WhatsApp and waiting for your selection...", flush=True)
+                    send_and_log(db, run_id, wa, prompt_msg)
+                    meal_reply = poll_whatsapp_with_event_loop(
+                        page, wa, after_utc=meal_sent_at, timeout_seconds=otp_timeout_sec, seen_sids=seen_meal_sids
+                    )
+                    if not meal_reply:
+                        booking_state = "meal_choice_timeout"
+                        status_message = "Timed out waiting for meal selection on WhatsApp."
+                        send_and_log(db, run_id, wa, status_message)
+                        db.finish_run(run_id, page.url, auth_state, booking_state, status_message, {"options": meal_options})
+                        return {"run_id": run_id, "auth_state": auth_state, "booking_state": booking_state, "status_message": status_message}
+                    db.log_whatsapp(
+                        run_id=run_id,
+                        direction="inbound",
+                        body=meal_reply["body"],
+                        twilio_sid=meal_reply.get("sid", ""),
+                    )
+                    chosen_meal = parse_meal_choice(meal_reply["body"], meal_options)
+                    if not chosen_meal:
+                        booking_state = "meal_choice_invalid"
+                        status_message = f"Could not match your reply to {meal_options}. Stopped."
+                        send_and_log(db, run_id, wa, status_message)
+                        db.finish_run(run_id, page.url, auth_state, booking_state, status_message, {"options": meal_options})
+                        return {"run_id": run_id, "auth_state": auth_state, "booking_state": booking_state, "status_message": status_message}
+                elif meal_options and meal_query:
+                    chosen_meal = parse_meal_choice(meal_query, meal_options) or meal_query
+                elif meal_query:
+                    chosen_meal = meal_query
+
+                if chosen_meal and click_meal_option_or_card(page, chosen_meal):
+                    clicked_parts = [chosen_meal]
+                    confirm_candidates = page.get_by_role(
+                        "button", name=re.compile(r"\b(book|confirm|reserve|submit|order)\b", re.I)
+                    )
+                    for idx in range(min(confirm_candidates.count(), 10)):
+                        cand = confirm_candidates.nth(idx)
+                        if cand.is_visible() and cand.is_enabled():
+                            lbl = sanitize_for_db(cand.inner_text())
+                            if not re.search(r"(order again|review order)", lbl, re.I) and lbl.lower() != chosen_meal.lower():
+                                cand.click()
+                                clicked_parts.append(lbl)
+                                break
+                    clicked_label = " -> ".join(clicked_parts)
+
+                if not clicked_label:
+                    saved_playbook = load_playbook(playbook_path)
+                    if saved_playbook:
+                        clicked_label = execute_playbook_steps(page, saved_playbook["steps"])
 
                 if not clicked_label:
                     book_btn = None
@@ -624,8 +924,17 @@ def run_agent(
                     post_lines = get_visible_lines(page, max_lines=20)
                     booking_state = "booked_action_executed"
                     booking_date_to_save = today_ist
-                    status_message = " | ".join(post_lines[:5])
+                    choice_display = re.sub(r"^[^\w]+|[^\w]+$", "", chosen_meal or clicked_label).strip() or clicked_label
+                    confirm_note = next(
+                        (ln for ln in post_lines if ALREADY_BOOKED_RE.search(ln) or re.search(r"\b(booked|confirmed)\b", ln, re.I)),
+                        "",
+                    )
+                    status_message = f"Your meal has been booked with your preferred choice: {choice_display}"
+                    if confirm_note:
+                        status_message += f" ({confirm_note})"
                     details = {"clicked": clicked_label, "post_lines": post_lines[:10]}
+                    if explored_labels:
+                        details["explored"] = explored_labels
                     send_and_log(db, run_id, wa, status_message)
                 else:
                     status_message, details = capture_ui_change_observation(
@@ -765,6 +1074,110 @@ def install_offline_routes(page: Page, scenario: str) -> None:
         url = request.url
         if not url.startswith(f"https://{ALLOWED_HOST}"):
             route.abort()
+            return
+
+        if scenario == "explore_hidden_tab":
+            html = """<!doctype html><html><head><title>ApplyWizz Pantry</title></head><body>
+            <main id="app">
+              <h1>Sign in to Snackify</h1>
+              <input type="email" placeholder="Enter your email" id="emailInput" />
+              <button type="button" id="contBtn">Continue →</button>
+            </main>
+            <script>
+              document.getElementById('contBtn').onclick = () => {
+                document.getElementById('app').innerHTML = `
+                  <h1>Welcome back</h1>
+                  <p>Enter the 6-digit code from Microsoft Authenticator</p>
+                  <input type="text" placeholder="000000" id="otpInput" />
+                  <button type="button" id="verifyBtn">Sign in →</button>
+                `;
+                document.getElementById('verifyBtn').onclick = () => {
+                  if (/^\\d{6}$/.test(document.getElementById('otpInput').value)) {
+                    history.replaceState({}, '', '/request');
+                    document.getElementById('app').innerHTML = `
+                      <header>Applywizz Pantry</header>
+                      <button type="button" id="otherTab">Coffee Menu</button>
+                      <button type="button" id="nightTab">Night Shift</button>
+                      <div id="content"><p>Welcome to Pantry</p></div>
+                    `;
+                    document.getElementById('otherTab').onclick = () => {
+                      document.getElementById('content').innerHTML = '<p>Hot Beverages Only</p>';
+                    };
+                    document.getElementById('nightTab').onclick = () => {
+                      document.getElementById('content').innerHTML = `
+                        <a href="#box" id="boxLink">My Meal Box</a>
+                      `;
+                      document.getElementById('boxLink').onclick = (e) => {
+                        e.preventDefault();
+                        document.getElementById('content').innerHTML = `
+                          <h2>Tomorrow's Meal</h2>
+                          <button type="button" id="vegBtn"><span>🥬</span><span>Veg</span></button>
+                          <button type="button" id="eggBtn"><span>🥚</span><span>Egg</span></button>
+                          <button type="button" id="nonVegBtn"><span>🍗</span><span>Non-Veg</span></button>
+                        `;
+                        const confirm = (name) => {
+                          document.getElementById('app').innerHTML = `
+                            <h1>Applywizz Pantry</h1>
+                            <p>Booking Confirmed: ${name}</p>
+                          `;
+                        };
+                        document.getElementById('vegBtn').onclick = () => confirm('Veg');
+                        document.getElementById('eggBtn').onclick = () => confirm('Egg');
+                        document.getElementById('nonVegBtn').onclick = () => confirm('Non-Veg');
+                      };
+                    };
+                  }
+                };
+              };
+            </script></body></html>"""
+            route.fulfill(status=200, content_type="text/html", body=html)
+            return
+
+        if scenario == "night_shift_veg_egg_nonveg":
+            html = """<!doctype html><html><head><title>ApplyWizz Pantry</title></head><body>
+            <main id="app">
+              <h1>Sign in to Snackify</h1>
+              <input type="email" placeholder="Enter your email" id="emailInput" />
+              <button type="button" id="contBtn">Continue →</button>
+            </main>
+            <script>
+              document.getElementById('contBtn').onclick = () => {
+                document.getElementById('app').innerHTML = `
+                  <h1>Welcome back</h1>
+                  <p>Enter the 6-digit code from Microsoft Authenticator</p>
+                  <input type="text" placeholder="000000" id="otpInput" />
+                  <button type="button" id="verifyBtn">Sign in →</button>
+                `;
+                document.getElementById('verifyBtn').onclick = () => {
+                  if (/^\\d{6}$/.test(document.getElementById('otpInput').value)) {
+                    history.replaceState({}, '', '/request');
+                    document.getElementById('app').innerHTML = `
+                      <header>Applywizz Pantry</header>
+                      <h2>Tomorrow's Meal</h2>
+                      <p>Thu, 17 Dec</p>
+                      <p>⏰ 3h 57m left</p>
+                      <p>Book by 12 AM</p>
+                      <p>Night shift: book the meal for Thu, 17 Dec between 6:00 PM and 12:00 AM, one day before.</p>
+                      <button type="button" id="cardVeg"><span>🥬</span><span>Veg</span></button>
+                      <button type="button" id="cardEgg"><span>🥚</span><span>Egg</span></button>
+                      <button type="button" id="cardNonVeg"><span>🍗</span><span>Non-Veg</span></button>
+                      <button type="button" id="bookBtn">Book Meal</button>
+                    `;
+                    let chosen = '';
+                    document.getElementById('cardVeg').onclick = () => { chosen = 'Veg'; };
+                    document.getElementById('cardEgg').onclick = () => { chosen = 'Egg'; };
+                    document.getElementById('cardNonVeg').onclick = () => { chosen = 'Non-Veg'; };
+                    document.getElementById('bookBtn').onclick = () => {
+                      document.getElementById('app').innerHTML = `
+                        <h1>Applywizz Pantry</h1>
+                        <p>Booking Confirmed: ${chosen || 'None'} for Thu, 17 Dec</p>
+                      `;
+                    };
+                  }
+                };
+              };
+            </script></body></html>"""
+            route.fulfill(status=200, content_type="text/html", body=html)
             return
 
         if scenario == "multi_step_meals_tab":
@@ -997,6 +1410,110 @@ def install_offline_routes(page: Page, scenario: str) -> None:
             route.fulfill(status=200, content_type="text/html", body=html)
             return
 
+        if scenario == "explore_hidden_tab":
+            html = """<!doctype html><html><head><title>ApplyWizz Pantry</title></head><body>
+            <main id="app">
+              <h1>Sign in to Snackify</h1>
+              <input type="email" placeholder="Enter your email" id="emailInput" />
+              <button type="button" id="contBtn">Continue →</button>
+            </main>
+            <script>
+              document.getElementById('contBtn').onclick = () => {
+                document.getElementById('app').innerHTML = `
+                  <h1>Welcome back</h1>
+                  <p>Enter the 6-digit code from Microsoft Authenticator</p>
+                  <input type="text" placeholder="000000" id="otpInput" />
+                  <button type="button" id="verifyBtn">Sign in →</button>
+                `;
+                document.getElementById('verifyBtn').onclick = () => {
+                  if (/^\\d{6}$/.test(document.getElementById('otpInput').value)) {
+                    history.replaceState({}, '', '/request');
+                    document.getElementById('app').innerHTML = `
+                      <header>Applywizz Pantry</header>
+                      <button type="button" id="otherTab">Coffee Menu</button>
+                      <button type="button" id="nightTab">Night Shift</button>
+                      <div id="content"><p>Welcome to Pantry</p></div>
+                    `;
+                    document.getElementById('otherTab').onclick = () => {
+                      document.getElementById('content').innerHTML = '<p>Hot Beverages Only</p>';
+                    };
+                    document.getElementById('nightTab').onclick = () => {
+                      document.getElementById('content').innerHTML = `
+                        <a href="#box" id="boxLink">My Meal Box</a>
+                      `;
+                      document.getElementById('boxLink').onclick = (e) => {
+                        e.preventDefault();
+                        document.getElementById('content').innerHTML = `
+                          <h2>Tomorrow's Meal</h2>
+                          <button type="button" id="vegBtn"><span>🥬</span><span>Veg</span></button>
+                          <button type="button" id="eggBtn"><span>🥚</span><span>Egg</span></button>
+                          <button type="button" id="nonVegBtn"><span>🍗</span><span>Non-Veg</span></button>
+                        `;
+                        const confirm = (name) => {
+                          document.getElementById('app').innerHTML = `
+                            <h1>Applywizz Pantry</h1>
+                            <p>Booking Confirmed: ${name}</p>
+                          `;
+                        };
+                        document.getElementById('vegBtn').onclick = () => confirm('Veg');
+                        document.getElementById('eggBtn').onclick = () => confirm('Egg');
+                        document.getElementById('nonVegBtn').onclick = () => confirm('Non-Veg');
+                      };
+                    };
+                  }
+                };
+              };
+            </script></body></html>"""
+            route.fulfill(status=200, content_type="text/html", body=html)
+            return
+
+        if scenario == "night_shift_veg_egg_nonveg":
+            html = """<!doctype html><html><head><title>ApplyWizz Pantry</title></head><body>
+            <main id="app">
+              <h1>Sign in to Snackify</h1>
+              <input type="email" placeholder="Enter your email" id="emailInput" />
+              <button type="button" id="contBtn">Continue →</button>
+            </main>
+            <script>
+              document.getElementById('contBtn').onclick = () => {
+                document.getElementById('app').innerHTML = `
+                  <h1>Welcome back</h1>
+                  <p>Enter the 6-digit code from Microsoft Authenticator</p>
+                  <input type="text" placeholder="000000" id="otpInput" />
+                  <button type="button" id="verifyBtn">Sign in →</button>
+                `;
+                document.getElementById('verifyBtn').onclick = () => {
+                  if (/^\\d{6}$/.test(document.getElementById('otpInput').value)) {
+                    history.replaceState({}, '', '/request');
+                    document.getElementById('app').innerHTML = `
+                      <header>Applywizz Pantry</header>
+                      <h2>Tomorrow's Meal</h2>
+                      <p>Thu, 17 Dec</p>
+                      <p>⏰ 3h 57m left</p>
+                      <p>Book by 12 AM</p>
+                      <p>Night shift: book the meal for Thu, 17 Dec between 6:00 PM and 12:00 AM, one day before.</p>
+                      <button type="button" id="cardVeg"><span>🥬</span><span>Veg</span></button>
+                      <button type="button" id="cardEgg"><span>🥚</span><span>Egg</span></button>
+                      <button type="button" id="cardNonVeg"><span>🍗</span><span>Non-Veg</span></button>
+                      <button type="button" id="bookBtn">Book Meal</button>
+                    `;
+                    let chosen = '';
+                    document.getElementById('cardVeg').onclick = () => { chosen = 'Veg'; };
+                    document.getElementById('cardEgg').onclick = () => { chosen = 'Egg'; };
+                    document.getElementById('cardNonVeg').onclick = () => { chosen = 'Non-Veg'; };
+                    document.getElementById('bookBtn').onclick = () => {
+                      document.getElementById('app').innerHTML = `
+                        <h1>Applywizz Pantry</h1>
+                        <p>Booking Confirmed: ${chosen || 'None'} for Thu, 17 Dec</p>
+                      `;
+                    };
+                  }
+                };
+              };
+            </script></body></html>"""
+            route.fulfill(status=200, content_type="text/html", body=html)
+            return
+
         if scenario == "multi_step_meals_tab":
             html = """<!doctype html><html><head><title>ApplyWizz Pantry</title></head><body>
             <main id="app">
@@ -1147,7 +1664,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--offline-test",
-        choices=["otp_then_closed_6pm", "otp_then_book_open", "otp_then_already_booked", "changed_ui_stranger", "multi_step_meals_tab"],
+        choices=["otp_then_closed_6pm", "otp_then_book_open", "otp_then_already_booked", "changed_ui_stranger", "multi_step_meals_tab", "night_shift_veg_egg_nonveg", "explore_hidden_tab"],
         default="",
         help="Run an offline end-to-end simulation without accessing live Snackify or Twilio",
     )

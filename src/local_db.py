@@ -115,13 +115,14 @@ class LocalDB:
             )
 
     def is_booked_for_date(self, booking_date: str) -> bool:
-        """Return True if a booking or already-booked confirmation exists for booking_date."""
+        """Return True if a live booking or already-booked confirmation exists for booking_date."""
         with self._connect() as conn:
             row = conn.execute(
                 """
                 SELECT 1 FROM runs
                 WHERE booking_date = ?
-                  AND booking_state IN ('booked_action_executed', 'already_booked')
+                  AND mode NOT LIKE 'offline:%'
+                  AND booking_state IN ('booked_action_executed', 'booked_via_auto_playbook', 'already_booked')
                 LIMIT 1
                 """,
                 (booking_date,),
