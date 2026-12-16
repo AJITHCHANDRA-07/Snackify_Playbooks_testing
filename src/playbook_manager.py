@@ -12,7 +12,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 FORBIDDEN_PLAYBOOK_LABEL_RE = re.compile(
-    r"\b(cancel|delete|remove|logout|sign out|operations|account menu|order again)\b",
+    r"\b(cancel|delete|remove|logout|sign out|operations|account menu|order again|review order)\b",
     re.IGNORECASE,
 )
 
@@ -74,7 +74,7 @@ def call_llm_for_playbook(
         "You map web UI controls for a meal-booking page. "
         "Return ONLY valid JSON with keys: meals_tab_name, meal_option_name, book_confirm_name, reason. "
         "Values must be EXACT label strings from observed_controls or null. "
-        "Never select Cancel, Delete, Remove, Operations, Account menu, or Order Again."
+        "Never select Cancel, Delete, Remove, Operations, Account menu, Order Again, or Review Order."
     )
     user_prompt = json.dumps(
         {
@@ -164,8 +164,9 @@ def discover_and_save_playbook(
     observed_controls: list[dict[str, Any]],
     aria_snapshot: str,
     target_meal: str,
+    persist: bool = True,
 ) -> tuple[dict[str, Any] | None, str]:
-    """Discover updated playbook steps via configured LLM API and persist them."""
+    """Discover updated playbook steps via configured LLM API and optionally persist them."""
     api_key = os.environ.get("LLM_API_KEY", "").strip()
     if not api_key:
         return None, "LLM_API_KEY not configured"
@@ -183,12 +184,15 @@ def discover_and_save_playbook(
         model=model,
     )
     steps = validate_discovered_steps(raw, observed_controls)
-    if not steps["meal_option_name"] and not steps["book_confirm_name"]:
-        return None, "LLM did not identify a valid enabled meal/book control"
-    saved = save_playbook(
-        playbook_path,
-        steps=steps,
-        source="llm_auto",
-        reason=str(raw.get("reason", ""))[:200],
-    )
-    return saved, "ok"
+    if not steps["meals_tab_name"] and not steps["meal_option_name"] and not steps["book_confirm_name"]:
+        return None, "LLM did not identify a valid enabled navigation, meal, or book control"
+    reason = str(raw.get("reason", ""))[:200]
+    if persist and (steps["meal_option_name"] or steps["book_confirm_name"]):
+        saved = save_playbook(
+            playbook_path,
+            steps=steps,
+            source="llm_auto",
+            reason=reason,
+        )
+        return saved, "ok"
+    return {"version": 1, "source": "llm_auto", "reason": reason, "steps": steps}, "ok"
